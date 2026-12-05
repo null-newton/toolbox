@@ -27,6 +27,7 @@ import {
   ChromaRenderer,
   detectKey,
   downloadBlob,
+  downloadUrl,
   fromHex,
   pickRecorderMime,
   sampleColor,
@@ -34,6 +35,7 @@ import {
   type Layer,
   type RGB,
 } from './chroma'
+import { ClipExportUnsupportedError, exportClip, isCancel, type ClipExport } from './export-clip'
 
 const STR = {
   en: {
@@ -76,7 +78,11 @@ const STR = {
     stop: 'Stop & save',
     exportClip: 'Export video',
     exporting: 'Rendering video',
+    exportFailed: 'The video could not be exported. Try another file.',
     cancel: 'Cancel',
+    ready: 'Your video is ready',
+    downloadVideo: 'Download video',
+    discard: 'Discard',
     recording: 'Recording',
     noRecorder: 'This browser cannot record video. Try a recent Chrome, Edge, Firefox or Safari.',
     cameraError: 'Could not open the camera. Check that this site may use it.',
@@ -125,7 +131,11 @@ const STR = {
     stop: 'Stoppen & opslaan',
     exportClip: 'Video exporteren',
     exporting: 'Video renderen',
+    exportFailed: 'De video kon niet worden geëxporteerd. Probeer een ander bestand.',
     cancel: 'Annuleren',
+    ready: 'Je video is klaar',
+    downloadVideo: 'Video downloaden',
+    discard: 'Verwijderen',
     recording: 'Opname',
     noRecorder: 'Deze browser kan geen video opnemen. Probeer een recente Chrome, Edge, Firefox of Safari.',
     cameraError: 'De camera kon niet worden geopend. Controleer of deze site hem mag gebruiken.',
@@ -145,6 +155,7 @@ interface Media {
   height: number
   name: string
   url?: string
+  file?: File
 }
 
 type BgMode = 'transparent' | 'color' | 'gradient' | 'file'
@@ -174,6 +185,7 @@ export function GreenscreenStudio() {
   const streamRef = useRef<MediaStream | null>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
   const audioRef = useRef<{ ctx: AudioContext; dest: MediaStreamAudioDestinationNode; el: HTMLMediaElement } | null>(null)
+  const exportRef = useRef<ClipExport | null>(null)
   const dragRef = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null)
 
   const [fg, setFg] = useState<Media | null>(null)
@@ -199,6 +211,20 @@ export function GreenscreenStudio() {
   const [progress, setProgress] = useState(0)
   const [outSize, setOutSize] = useState<[number, number]>([0, 0])
   const [error, setError] = useState('')
+  // Finished video, saved by an explicit click: browsers block downloads that start long after the user's click
+  const [result, setResult] = useState<{ url: string; name: string; size: number } | null>(null)
+  const resultUrlRef = useRef<string | null>(null)
+  const showResult = useCallback((blob: Blob, name: string) => {
+    if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
+    const url = URL.createObjectURL(blob)
+    resultUrlRef.current = url
+    setResult({ url, name, size: blob.size })
+  }, [])
+  const discardResult = () => {
+    if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
+    resultUrlRef.current = null
+    setResult(null)
+  }
   const [dragging, setDragging] = useState(false)
 
   // Latest render inputs, read from the animation loop without restarting it
@@ -256,6 +282,8 @@ export function GreenscreenStudio() {
   // Clean up on unmount
   useEffect(() => () => {
     recorderRef.current?.stop()
+    exportRef.current?.cancel()
+    if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
     streamRef.current?.getTracks().forEach((track) => track.stop())
     rendererRef.current?.dispose()
     audioRef.current?.ctx.close()
@@ -401,6 +429,7 @@ export function GreenscreenStudio() {
     const mime = pickRecorderMime()
     if (!canvas || !fg || !mime || typeof canvas.captureStream !== 'function') { setError(t.noRecorder); return }
     setError('')
+    discardResult()
 
     const stream = canvas.captureStream(30)
     if (fg.kind === 'camera') {
@@ -434,7 +463,7 @@ export function GreenscreenStudio() {
       }
       if (cancelled || !chunks.length) return
       const type = mime.split(';')[0]
-      downloadBlob(new Blob(chunks, { type }), `${stem(fg)}-greenscreen.${type === 'video/mp4' ? 'mp4' : 'webm'}`)
+      showResult(new Blob(chunks, { type }), `${stem(fg)}-greenscreen.${type === 'video/mp4' ? 'mp4' : 'webm'}`)
     }
     ;(recorder as MediaRecorder & { cancel?: () => void }).cancel = () => { cancelled = true; recorder.stop() }
 
@@ -452,6 +481,45 @@ export function GreenscreenStudio() {
     }
     recorderRef.current = recorder
     setRecording(mode)
+  }
+
+  // Render the whole clip off-screen and save it when done; falls back to realtime recording
+  const exportVideo = async () => {
+    const canvas = canvasRef.current
+    if (!canvas || !fg?.file || fg.kind !== 'video') return
+    setError('')
+    discardResult()
+    setProgress(0)
+    setRecording('clip')
+    const bgVideo = bgMode === 'file' && bgFile?.kind === 'video' && bgFile.file
+      ? { file: bgFile.file, width: bgFile.width, height: bgFile.height, duration: (bgFile.el as HTMLVideoElement).duration }
+      : null
+    const job = exportClip(
+      fg.file,
+      [canvas.width, canvas.height],
+      { ...params, matte: false },
+      { still: bgVideo ? null : bgLayer, video: bgVideo },
+      setProgress,
+    )
+    exportRef.current = job
+    let fallback = false
+    try {
+      const { blob, ext } = await job.promise
+      showResult(blob, `${stem(fg)}-greenscreen.${ext}`)
+    } catch (err) {
+      if (err instanceof ClipExportUnsupportedError) fallback = true
+      else if (!isCancel(err)) setError(t.exportFailed)
+    } finally {
+      exportRef.current = null
+      setRecording(null)
+      setProgress(0)
+    }
+    if (fallback) await startRecording('clip')
+  }
+
+  const cancelExport = () => {
+    if (exportRef.current) exportRef.current.cancel()
+    else stopRecording(true)
   }
 
   const stopRecording = (cancel = false) => {
@@ -619,13 +687,30 @@ export function GreenscreenStudio() {
           <Panel icon={<Download className="size-4 text-emerald-300" />} title={t.export}>
             <div className="space-y-2">
               <button type="button" onClick={snapshot} disabled={!fg} className={`${btnPrimary} w-full`}><Download className="size-4" /> {t.snapshot}</button>
-              {recording ? (
+              {result && !recording && (
+                <div className="space-y-2 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.06] p-3">
+                  <p className="flex items-center gap-2 text-xs font-semibold text-emerald-200"><Check className="size-3.5" /> {t.ready}</p>
+                  <p className="truncate text-[11px] text-slate-500">{result.name} · {formatBytes(result.size)}</p>
+                  <button type="button" onClick={() => downloadUrl(result.url, result.name)} className={`${btnPrimary} w-full`}><Download className="size-4" /> {t.downloadVideo}</button>
+                  <button type="button" onClick={discardResult} className="w-full py-1 text-xs text-slate-500 hover:text-slate-300">{t.discard}</button>
+                </div>
+              )}
+              {recording === 'clip' ? (
+                <div className="space-y-3 rounded-xl border border-white/8 bg-black/20 p-3">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="flex items-center gap-2 font-medium text-slate-300"><LoaderCircle className="size-3.5 animate-spin text-emerald-300" /> {t.exporting}</span>
+                    <span className="font-mono text-emerald-300">{Math.round(progress * 100)}%</span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-white/8"><div className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400 transition-all" style={{ width: `${Math.round(progress * 100)}%` }} /></div>
+                  <button type="button" onClick={cancelExport} className={`${btnGhost} w-full justify-center`}><X className="size-4" /> {t.cancel}</button>
+                </div>
+              ) : recording ? (
                 <div className="grid grid-cols-2 gap-2">
                   <button type="button" onClick={() => stopRecording(true)} className={`${btnGhost} justify-center`}><X className="size-4" /> {t.cancel}</button>
                   <button type="button" onClick={() => stopRecording()} className={`${btnDanger} justify-center`}><Square className="size-3.5 fill-current" /> {t.stop}</button>
                 </div>
               ) : fg?.kind === 'video' ? (
-                <button type="button" onClick={() => startRecording('clip')} className={`${btnGhost} w-full justify-center`}><Video className="size-4" /> {t.exportClip}</button>
+                <button type="button" onClick={exportVideo} className={`${btnGhost} w-full justify-center`}><Video className="size-4" /> {t.exportClip}</button>
               ) : (
                 <button type="button" onClick={() => startRecording('manual')} disabled={!animated} className={`${btnGhost} w-full justify-center`}><Circle className="size-3.5 fill-rose-500 text-rose-500" /> {t.record}</button>
               )}
@@ -712,12 +797,12 @@ async function openMedia(file: File): Promise<Media> {
         video.onloadeddata = () => resolve()
         video.onerror = () => reject(new Error('decode'))
       })
-      return { kind: 'video', el: video, width: video.videoWidth, height: video.videoHeight, name: file.name, url }
+      return { kind: 'video', el: video, width: video.videoWidth, height: video.videoHeight, name: file.name, url, file }
     }
     const image = new Image()
     image.src = url
     await image.decode()
-    return { kind: 'image', el: image, width: image.naturalWidth, height: image.naturalHeight, name: file.name, url }
+    return { kind: 'image', el: image, width: image.naturalWidth, height: image.naturalHeight, name: file.name, url, file }
   } catch (err) {
     URL.revokeObjectURL(url)
     throw err
@@ -764,6 +849,10 @@ function waitFor(check: () => boolean, timeout = 3000) {
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
 const stem = (media: Media | null) => (media?.name ?? 'greenscreen').replace(/\.[^.]+$/, '')
+
+function formatBytes(bytes: number) {
+  return bytes < 1024 ** 2 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`
+}
 
 function formatTime(seconds: number) {
   const s = Math.floor(seconds)

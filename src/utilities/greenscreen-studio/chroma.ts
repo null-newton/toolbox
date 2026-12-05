@@ -246,10 +246,17 @@ export function pickRecorderMime() {
 }
 
 export function downloadBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob)
+  downloadUrl(URL.createObjectURL(blob), filename, true)
+}
+
+/** Save an object URL as a file. The link must be in the document for Firefox; revoke late so slow saves finish. */
+export function downloadUrl(url: string, filename: string, revoke = false) {
   const a = document.createElement('a')
   a.href = url
   a.download = filename
+  a.style.display = 'none'
+  document.body.appendChild(a)
   a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  a.remove()
+  if (revoke) setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
