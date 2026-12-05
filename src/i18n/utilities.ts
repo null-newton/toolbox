@@ -223,6 +223,10 @@ const UTILITY_I18N: Record<string, Record<Lang, Localized>> = {
         'Maak memes van populaire templates of je eigen afbeelding, GIF of video — voeg bijschriften toe, spiegel en draai, en download.',
     },
   },
+  'greenscreen-studio': {
+    en: { name: 'Greenscreen Studio', description: 'Key out a green or blue screen from your webcam, a photo or a video, swap in any background and export a PNG or video — all in your browser.' },
+    nl: { name: 'Greenscreen-studio', description: 'Haal een groen of blauw scherm weg uit je webcam, een foto of een video, kies een andere achtergrond en exporteer als PNG of video — alles in je browser.' },
+  },
   'video-editor': {
     en: {
       name: 'Video Editor',

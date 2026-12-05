@@ -38,6 +38,7 @@ import {
   countdownBoardIcon,
   starMapIcon,
   lightroomPresetsIcon,
+  greenscreenIcon,
 } from './icons'
 
 // Register every utility here. Order determines sidebar order.
@@ -274,6 +275,18 @@ registerUtility({
   availableWithoutAccount: true,
   component: lazy(() =>
     import('./background-remover/BackgroundRemover').then((m) => ({ default: m.BackgroundRemover }))
+  ),
+})
+
+registerUtility({
+  id: 'greenscreen-studio',
+  name: 'Greenscreen Studio',
+  description: 'Key out a green or blue screen from your webcam, a photo or a video, swap in any background and export a PNG or video — all in your browser.',
+  icon: greenscreenIcon,
+  category: 'media',
+  availableWithoutAccount: true,
+  component: lazy(() =>
+    import('./greenscreen-studio/GreenscreenStudio').then((m) => ({ default: m.GreenscreenStudio }))
   ),
 })
 
