@@ -3,11 +3,16 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from
 import {
   Camera,
   Check,
+  ChevronDown,
+  ChevronUp,
   Circle,
   Download,
   Eye,
+  EyeOff,
   FlipHorizontal2,
+  Image as ImageIcon,
   ImagePlus,
+  Layers,
   LoaderCircle,
   Move,
   Pause,
@@ -16,6 +21,7 @@ import {
   RotateCcw,
   ScanEye,
   Square,
+  Trash2,
   UploadCloud,
   Video,
   WandSparkles,
@@ -25,26 +31,40 @@ import { useT } from '../../i18n/LanguageContext'
 import { ToolHeader } from '../../components/ToolHeader'
 import {
   ChromaRenderer,
+  containFit,
   detectKey,
   downloadBlob,
   downloadUrl,
   fromHex,
+  keyAlpha,
   pickRecorderMime,
   sampleColor,
   toHex,
   type Layer,
+  type LayerParams,
+  type RenderOptions,
   type RGB,
+  type StackItem,
 } from './chroma'
-import { ClipExportUnsupportedError, exportClip, isCancel, type ClipExport } from './export-clip'
+import { ClipExportUnsupportedError, exportClip, isCancel, type ClipExport, type ExportLayer } from './export-clip'
 
 const STR = {
   en: {
     eyebrow: 'Chroma key · on-device',
-    intro: 'Key out a green or blue screen from your webcam, a photo or a video, put anything behind it and export a PNG or video. Nothing is uploaded.',
+    intro: 'Key out green or blue screens from your webcam, photos and videos, stack them as layers over any background and export a PNG or video. Nothing is uploaded.',
     source: 'Foreground',
     camera: 'Webcam',
     upload: 'Upload',
-    stopCamera: 'Stop camera',
+    addCamera: 'Add webcam',
+    addFile: 'Add layer',
+    layers: 'Layers',
+    topFirst: 'Top first',
+    hide: 'Hide layer',
+    show: 'Show layer',
+    up: 'Move up',
+    down: 'Move down',
+    remove: 'Remove layer',
+    lengthNote: 'The video lasts as long as “{name}” and uses its sound; shorter clips loop.',
     dropTitle: 'Start with your webcam or a file',
     dropHint: 'Drop a photo or video shot in front of a green or blue screen',
     formats: 'JPG, PNG, WebP, MP4, WebM or MOV',
@@ -64,12 +84,16 @@ const STR = {
     yourFile: 'Your image or video',
     replaceBg: 'Choose background file',
     position: 'Position',
+    frame: 'Video format',
+    frameFg: 'Bottom layer',
+    frameBg: 'Background',
+    frameBgHint: 'Upload a background image or video to use its shape',
     scale: 'Size',
     x: 'Horizontal',
     y: 'Vertical',
     mirror: 'Mirror',
     reset: 'Reset',
-    dragHint: 'Drag the preview to move the subject',
+    dragHint: 'Click a layer in the preview to select it, drag to move it',
     composite: 'Result',
     matte: 'Matte',
     export: 'Export',
@@ -93,11 +117,20 @@ const STR = {
   },
   nl: {
     eyebrow: 'Chroma key · op je apparaat',
-    intro: 'Haal een groen of blauw scherm weg uit je webcam, een foto of een video, zet er iets anders achter en exporteer als PNG of video. Er wordt niets geüpload.',
+    intro: 'Haal groene of blauwe schermen weg uit je webcam, foto’s en video’s, stapel ze als lagen op elke achtergrond en exporteer als PNG of video. Er wordt niets geüpload.',
     source: 'Voorgrond',
     camera: 'Webcam',
     upload: 'Uploaden',
-    stopCamera: 'Camera stoppen',
+    addCamera: 'Webcam toevoegen',
+    addFile: 'Laag toevoegen',
+    layers: 'Lagen',
+    topFirst: 'Bovenste eerst',
+    hide: 'Laag verbergen',
+    show: 'Laag tonen',
+    up: 'Omhoog',
+    down: 'Omlaag',
+    remove: 'Laag verwijderen',
+    lengthNote: 'De video duurt even lang als “{name}” en gebruikt het geluid daarvan; kortere clips herhalen.',
     dropTitle: 'Begin met je webcam of een bestand',
     dropHint: 'Sleep een foto of video hierheen, opgenomen voor een groen of blauw scherm',
     formats: 'JPG, PNG, WebP, MP4, WebM of MOV',
@@ -117,12 +150,16 @@ const STR = {
     yourFile: 'Je afbeelding of video',
     replaceBg: 'Achtergrondbestand kiezen',
     position: 'Positie',
+    frame: 'Videoformaat',
+    frameFg: 'Onderste laag',
+    frameBg: 'Achtergrond',
+    frameBgHint: 'Upload een achtergrondafbeelding of -video om de vorm ervan te gebruiken',
     scale: 'Grootte',
     x: 'Horizontaal',
     y: 'Verticaal',
     mirror: 'Spiegelen',
     reset: 'Herstellen',
-    dragHint: 'Sleep in het voorbeeld om het onderwerp te verplaatsen',
+    dragHint: 'Klik op een laag in het voorbeeld om hem te kiezen, sleep om te verplaatsen',
     composite: 'Resultaat',
     matte: 'Masker',
     export: 'Exporteren',
@@ -158,6 +195,12 @@ interface Media {
   file?: File
 }
 
+interface StackLayer extends LayerParams {
+  id: string
+  media: Media
+  visible: boolean
+}
+
 type BgMode = 'transparent' | 'color' | 'gradient' | 'file'
 
 const GRADIENTS: [string, string, string][] = [
@@ -173,8 +216,12 @@ const KEY_PRESETS: { id: 'green' | 'blue'; color: RGB }[] = [
   { id: 'blue', color: [0, 71, 187] },
 ]
 
-const DEFAULTS = { similarity: 0.4, smoothness: 0.12, spill: 0.25 }
+const DEFAULTS: Omit<LayerParams, 'mirror'> = { key: KEY_PRESETS[0].color, similarity: 0.4, smoothness: 0.12, spill: 0.25, scale: 1, offset: [0, 0] }
 const MAX_OUTPUT = 1920
+
+type Frame = 'foreground' | 'background' | '16:9' | '9:16' | '1:1' | '4:5'
+const FRAMES: Frame[] = ['foreground', 'background', '16:9', '9:16', '1:1', '4:5']
+const ratioOf = (f: Frame) => { const [w, h] = f.split(':').map(Number); return w / h }
 
 export function GreenscreenStudio() {
   const t = useT(STR)
@@ -186,21 +233,15 @@ export function GreenscreenStudio() {
   const recorderRef = useRef<MediaRecorder | null>(null)
   const audioRef = useRef<{ ctx: AudioContext; dest: MediaStreamAudioDestinationNode; el: HTMLMediaElement } | null>(null)
   const exportRef = useRef<ClipExport | null>(null)
-  const dragRef = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null)
+  const dragRef = useRef<{ id: string; x: number; y: number; ox: number; oy: number } | null>(null)
 
-  const [fg, setFg] = useState<Media | null>(null)
+  const [layers, setLayers] = useState<StackLayer[]>([]) // bottom → top
+  const [selectedId, setSelectedId] = useState<string | null>(null)
   const [bgFile, setBgFile] = useState<Media | null>(null)
   const [bgMode, setBgMode] = useState<BgMode>('gradient')
   const [bgColor, setBgColor] = useState('#1b3a8a')
   const [gradient, setGradient] = useState(2)
-
-  const [key, setKey] = useState<RGB>(KEY_PRESETS[0].color)
-  const [similarity, setSimilarity] = useState(DEFAULTS.similarity)
-  const [smoothness, setSmoothness] = useState(DEFAULTS.smoothness)
-  const [spill, setSpill] = useState(DEFAULTS.spill)
-  const [scale, setScale] = useState(1)
-  const [offset, setOffset] = useState<[number, number]>([0, 0])
-  const [mirror, setMirror] = useState(false)
+  const [frame, setFrame] = useState<Frame>('foreground')
   const [matte, setMatte] = useState(false)
   const [picking, setPicking] = useState(false)
 
@@ -211,6 +252,7 @@ export function GreenscreenStudio() {
   const [progress, setProgress] = useState(0)
   const [outSize, setOutSize] = useState<[number, number]>([0, 0])
   const [error, setError] = useState('')
+  const [dragging, setDragging] = useState(false)
   // Finished video, saved by an explicit click: browsers block downloads that start long after the user's click
   const [result, setResult] = useState<{ url: string; name: string; size: number } | null>(null)
   const resultUrlRef = useRef<string | null>(null)
@@ -225,35 +267,52 @@ export function GreenscreenStudio() {
     resultUrlRef.current = null
     setResult(null)
   }
-  const [dragging, setDragging] = useState(false)
 
-  // Latest render inputs, read from the animation loop without restarting it
-  const stateRef = useRef({ fg: null as Media | null, bgLayer: null as Layer | null, params: null as Parameters<ChromaRenderer['render']>[2] | null })
+  const selected = layers.find((l) => l.id === selectedId) ?? layers.at(-1) ?? null
+  const base = layers[0] ?? null
+  const visible = layers.filter((l) => l.visible)
+  const hasCamera = layers.some((l) => l.media.kind === 'camera')
+
+  const updateLayer = (id: string, patch: Partial<StackLayer>) => setLayers((ls) => ls.map((l) => (l.id === id ? { ...l, ...patch } : l)))
+  const update = (patch: Partial<StackLayer>) => selected && updateLayer(selected.id, patch)
 
   // Background canvas for colour / gradient modes
   const bgCanvas = useMemo(
     () => (bgMode === 'color' || bgMode === 'gradient' ? paintBackground(bgMode === 'color' ? bgColor : GRADIENTS[gradient]) : null),
     [bgMode, bgColor, gradient],
   )
-
   let bgLayer: Layer | null = null
   if (bgMode === 'file' && bgFile) {
     bgLayer = { source: bgFile.el, width: bgFile.width, height: bgFile.height, dynamic: bgFile.kind !== 'image' }
   } else if (bgCanvas) {
     bgLayer = { source: bgCanvas, width: bgCanvas.width, height: bgCanvas.height, dynamic: false }
   }
-  const params = { key, similarity, smoothness, spill, scale, offset, mirror, transparent: bgMode === 'transparent', matte }
+  const transparent = bgMode === 'transparent'
+  const stack: StackItem[] = visible.map((l) => ({
+    id: l.id,
+    layer: { source: l.media.el, width: l.media.width, height: l.media.height, dynamic: l.media.kind !== 'image' },
+    params: l,
+  }))
+  const renderOpts = { transparent, matteId: matte ? selected?.id ?? null : null }
+
+  // Latest render inputs, read from the animation loop without restarting it
+  const stateRef = useRef({ stack: [] as StackItem[], bgLayer: null as Layer | null, opts: { transparent: false } as RenderOptions, layers: [] as StackLayer[] })
   useLayoutEffect(() => {
-    stateRef.current = { fg, bgLayer, params }
+    stateRef.current = { stack, bgLayer, opts: renderOpts, layers }
   })
 
-  // Size the output canvas to the foreground
+  // Size the output canvas: the largest layer's resolution, in the chosen shape
+  const bgShape = bgFile ? bgFile.width / bgFile.height : null
+  const aspect = frame === 'foreground' || (frame === 'background' && !bgShape)
+    ? (base ? base.media.width / base.media.height : 16 / 9)
+    : frame === 'background' ? bgShape! : ratioOf(frame)
+  const longSide = Math.min(MAX_OUTPUT, Math.max(0, ...layers.map((l) => Math.max(l.media.width, l.media.height))))
   useEffect(() => {
     const canvas = canvasRef.current
-    if (!canvas || !fg) return
-    const ratio = Math.min(1, MAX_OUTPUT / Math.max(fg.width, fg.height))
-    canvas.width = Math.round((fg.width * ratio) / 2) * 2
-    canvas.height = Math.round((fg.height * ratio) / 2) * 2
+    if (!canvas || !longSide) return
+    const [w, h] = aspect >= 1 ? [longSide, longSide / aspect] : [longSide * aspect, longSide]
+    canvas.width = Math.max(2, Math.round(w / 2) * 2)
+    canvas.height = Math.max(2, Math.round(h / 2) * 2)
     setOutSize([canvas.width, canvas.height])
     if (!rendererRef.current) {
       try {
@@ -262,21 +321,18 @@ export function GreenscreenStudio() {
         setError(t.noWebgl)
       }
     }
-  }, [fg, t.noWebgl])
+  }, [longSide, aspect, t.noWebgl])
 
   // Render loop
   useEffect(() => {
-    let frame = 0
+    let raf = 0
     const loop = () => {
-      const { fg: media, bgLayer: bg, params: p } = stateRef.current
-      const renderer = rendererRef.current
-      if (media && renderer && p) {
-        renderer.render({ source: media.el, width: media.width, height: media.height, dynamic: media.kind !== 'image' }, bg, p)
-      }
-      frame = requestAnimationFrame(loop)
+      const { stack: s, bgLayer: bg, opts } = stateRef.current
+      if (rendererRef.current && s.length + (bg ? 1 : 0) > 0) rendererRef.current.render(s, bg, opts)
+      raf = requestAnimationFrame(loop)
     }
-    frame = requestAnimationFrame(loop)
-    return () => cancelAnimationFrame(frame)
+    raf = requestAnimationFrame(loop)
+    return () => cancelAnimationFrame(raf)
   }, [])
 
   // Clean up on unmount
@@ -284,7 +340,7 @@ export function GreenscreenStudio() {
     recorderRef.current?.stop()
     exportRef.current?.cancel()
     if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current)
-    streamRef.current?.getTracks().forEach((track) => track.stop())
+    stateRef.current.layers.forEach((l) => releaseMedia(l.media))
     rendererRef.current?.dispose()
     audioRef.current?.ctx.close()
   }, [])
@@ -297,22 +353,35 @@ export function GreenscreenStudio() {
     return () => { clearInterval(id); setElapsed(0) }
   }, [recording])
 
-  const releaseMedia = useCallback((media: Media | null) => {
-    if (!media) return
-    if (media.el instanceof HTMLVideoElement) {
-      media.el.pause()
-      if (media.el.srcObject instanceof MediaStream) media.el.srcObject.getTracks().forEach((track) => track.stop())
-    }
-    if (media.url) URL.revokeObjectURL(media.url)
-  }, [])
-
-  const replaceFg = (next: Media | null) => {
-    releaseMedia(stateRef.current.fg)
-    stateRef.current.fg = next
-    if (!next || next.kind !== 'camera') streamRef.current = null
-    setFg(next)
-    setPlaying(!!next && next.kind !== 'image')
+  const addLayer = (media: Media) => {
+    const id = crypto.randomUUID()
+    setLayers((ls) => [...ls, { ...DEFAULTS, id, media, visible: true, mirror: media.kind === 'camera' }])
+    setSelectedId(id)
+    if (media.kind !== 'image') setPlaying(true)
+    // Guess the key colour from the frame's edges
+    requestAnimationFrame(() => {
+      const found = detectKey(media.el, media.width, media.height)
+      if (found) updateLayer(id, { key: found })
+    })
   }
+
+  const removeLayer = (id: string) => {
+    const layer = layers.find((l) => l.id === id)
+    if (!layer) return
+    releaseMedia(layer.media)
+    if (layer.media.kind === 'camera') streamRef.current = null
+    setLayers((ls) => ls.filter((l) => l.id !== id))
+    if (selectedId === id) setSelectedId(null)
+  }
+
+  // Move a layer one step up (towards the front) or down
+  const moveLayer = (id: string, dir: 1 | -1) => setLayers((ls) => {
+    const i = ls.findIndex((l) => l.id === id), j = i + dir
+    if (i < 0 || j < 0 || j >= ls.length) return ls
+    const next = [...ls]
+    ;[next[i], next[j]] = [next[j], next[i]]
+    return next
+  })
 
   const startCamera = async () => {
     setError('')
@@ -330,9 +399,8 @@ export function GreenscreenStudio() {
       video.srcObject = stream
       await video.play()
       await waitFor(() => video.videoWidth > 0)
-      replaceFg({ kind: 'camera', el: video, width: video.videoWidth, height: video.videoHeight, name: 'webcam' })
       streamRef.current = stream
-      setMirror(true)
+      addLayer({ kind: 'camera', el: video, width: video.videoWidth, height: video.videoHeight, name: t.camera })
     } catch {
       setError(t.cameraError)
     } finally {
@@ -340,34 +408,26 @@ export function GreenscreenStudio() {
     }
   }
 
-  const loadFile = async (file: File | undefined, target: 'fg' | 'bg') => {
-    if (!file) return
+  const loadFiles = async (files: FileList | File[] | null | undefined, target: 'fg' | 'bg') => {
+    const list = Array.from(files ?? [])
+    if (!list.length) return
     setError('')
     setLoading(true)
     try {
-      const media = await openMedia(file)
-      if (target === 'fg') {
-        replaceFg(media)
-        setMirror(false)
-        if (media.el instanceof HTMLVideoElement) {
-          media.el.loop = true
-          media.el.muted = true
-          await media.el.play().catch(() => setPlaying(false))
-        }
-        // Guess the key colour from the frame's edges
-        requestAnimationFrame(() => {
-          const found = detectKey(media.el, media.width, media.height)
-          if (found) setKey(found)
-        })
-      } else {
-        if (bgFile) releaseMedia(bgFile)
+      for (const file of target === 'bg' ? list.slice(0, 1) : list) {
+        const media = await openMedia(file)
         if (media.el instanceof HTMLVideoElement) {
           media.el.loop = true
           media.el.muted = true
           await media.el.play().catch(() => {})
         }
-        setBgFile(media)
-        setBgMode('file')
+        if (target === 'fg') {
+          addLayer(media)
+        } else {
+          if (bgFile) releaseMedia(bgFile)
+          setBgFile(media)
+          setBgMode('file')
+        }
       }
     } catch {
       setError(t.fileError)
@@ -376,77 +436,98 @@ export function GreenscreenStudio() {
     }
   }
 
+  const videoEls = () => layers.filter((l) => l.media.kind === 'video').map((l) => l.media.el as HTMLVideoElement)
   const togglePlay = () => {
-    if (!fg || !(fg.el instanceof HTMLVideoElement) || fg.kind === 'camera') return
-    if (fg.el.paused) { fg.el.play(); setPlaying(true) } else { fg.el.pause(); setPlaying(false) }
+    const els = videoEls()
+    if (playing) { els.forEach((v) => v.pause()); setPlaying(false) }
+    else { els.forEach((v) => v.play().catch(() => {})); setPlaying(true) }
   }
 
   const autoDetect = () => {
-    if (!fg) return
-    const found = detectKey(fg.el, fg.width, fg.height)
-    if (found) { setKey(found); setError('') } else setError(t.autoFailed)
+    if (!selected) return
+    const found = detectKey(selected.media.el, selected.media.width, selected.media.height)
+    if (found) { update({ key: found }); setError('') } else setError(t.autoFailed)
   }
 
-  // Map a point in the preview to foreground pixel coordinates (inverse of the shader transform)
-  const toSourcePixel = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+  // Map a point in the preview to a layer's pixel coordinates (inverse of the shader transform)
+  const toLayerPixel = (layer: StackLayer, event: ReactPointerEvent<HTMLCanvasElement>) => {
     const rect = event.currentTarget.getBoundingClientRect()
     const u = (event.clientX - rect.left) / rect.width
     const v = 1 - (event.clientY - rect.top) / rect.height
-    let fu = (u - 0.5 - offset[0]) / scale + 0.5
-    const fv = (v - 0.5 - offset[1]) / scale + 0.5
-    if (mirror) fu = 1 - fu
-    return { x: fu * (fg?.width ?? 0), y: (1 - fv) * (fg?.height ?? 0), inside: fu >= 0 && fu <= 1 && fv >= 0 && fv <= 1 }
+    const fit = containFit(layer.media.width / layer.media.height, rect.width / rect.height)
+    let fu = (u - 0.5 - layer.offset[0]) / (layer.scale * fit[0]) + 0.5
+    const fv = (v - 0.5 - layer.offset[1]) / (layer.scale * fit[1]) + 0.5
+    if (layer.mirror) fu = 1 - fu
+    return { x: fu * layer.media.width, y: (1 - fv) * layer.media.height, inside: fu >= 0 && fu <= 1 && fv >= 0 && fv <= 1 }
   }
 
   const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!fg) return
-    if (picking) {
-      const p = toSourcePixel(event)
-      if (p.inside) setKey(sampleColor(fg.el, Math.round(p.x), Math.round(p.y)))
+    if (!layers.length) return
+    if (picking && selected) {
+      const p = toLayerPixel(selected, event)
+      if (p.inside) update({ key: sampleColor(selected.media.el, Math.round(p.x), Math.round(p.y)) })
       setPicking(false)
       return
     }
+    // Grab the topmost visible layer with a kept (non-keyed) pixel under the pointer, else the selected one
+    const hit = [...visible].reverse().find((l) => {
+      const p = toLayerPixel(l, event)
+      return p.inside && keyAlpha(sampleColor(l.media.el, Math.round(p.x), Math.round(p.y), 1), l) > 0.5
+    }) ?? selected
+    if (!hit) return
+    setSelectedId(hit.id)
     event.currentTarget.setPointerCapture(event.pointerId)
-    dragRef.current = { x: event.clientX, y: event.clientY, ox: offset[0], oy: offset[1] }
+    dragRef.current = { id: hit.id, x: event.clientX, y: event.clientY, ox: hit.offset[0], oy: hit.offset[1] }
   }
 
   const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     const drag = dragRef.current
     if (!drag) return
     const rect = event.currentTarget.getBoundingClientRect()
-    setOffset([
-      clamp(drag.ox + (event.clientX - drag.x) / rect.width, -1, 1),
-      clamp(drag.oy - (event.clientY - drag.y) / rect.height, -1, 1),
-    ])
+    updateLayer(drag.id, {
+      offset: [
+        clamp(drag.ox + (event.clientX - drag.x) / rect.width, -1, 1),
+        clamp(drag.oy - (event.clientY - drag.y) / rect.height, -1, 1),
+      ],
+    })
   }
 
+  // Export length (and audio) follow the longest visible video layer
+  const videoLayers = visible.filter((l) => l.media.kind === 'video')
+  const mainClip = videoLayers.reduce<StackLayer | null>((best, l) => {
+    const d = finiteDuration(l.media), bd = best ? finiteDuration(best.media) : -1
+    return d > bd ? l : best
+  }, null)
+  const name = stem((mainClip ?? selected ?? base)?.media ?? null)
+
   const snapshot = () => {
-    canvasRef.current?.toBlob((blob) => blob && downloadBlob(blob, `${stem(fg)}-greenscreen.png`), 'image/png')
+    canvasRef.current?.toBlob((blob) => blob && downloadBlob(blob, `${name}-greenscreen.png`), 'image/png')
   }
 
   const startRecording = async (mode: 'manual' | 'clip') => {
     const canvas = canvasRef.current
     const mime = pickRecorderMime()
-    if (!canvas || !fg || !mime || typeof canvas.captureStream !== 'function') { setError(t.noRecorder); return }
+    if (!canvas || !layers.length || !mime || typeof canvas.captureStream !== 'function') { setError(t.noRecorder); return }
     setError('')
     discardResult()
 
     const stream = canvas.captureStream(30)
-    if (fg.kind === 'camera') {
-      streamRef.current?.getAudioTracks().forEach((track) => stream.addTrack(track))
-    } else if (fg.el instanceof HTMLVideoElement) {
+    const clipEl = mode === 'clip' && mainClip ? (mainClip.media.el as HTMLVideoElement) : null
+    if (clipEl) {
       // Route the clip's audio into the recording (and the speakers)
-      if (!audioRef.current || audioRef.current.el !== fg.el) {
+      if (!audioRef.current || audioRef.current.el !== clipEl) {
         audioRef.current?.ctx.close()
         const ctx = new AudioContext()
-        const node = ctx.createMediaElementSource(fg.el)
+        const node = ctx.createMediaElementSource(clipEl)
         const dest = ctx.createMediaStreamDestination()
         node.connect(dest)
         node.connect(ctx.destination)
-        audioRef.current = { ctx, dest, el: fg.el }
+        audioRef.current = { ctx, dest, el: clipEl }
       }
       await audioRef.current.ctx.resume()
       audioRef.current.dest.stream.getAudioTracks().forEach((track) => stream.addTrack(track))
+    } else if (hasCamera) {
+      streamRef.current?.getAudioTracks().forEach((track) => stream.addTrack(track))
     }
 
     const chunks: Blob[] = []
@@ -457,24 +538,23 @@ export function GreenscreenStudio() {
       recorderRef.current = null
       setRecording(null)
       setProgress(0)
-      if (fg.el instanceof HTMLVideoElement && fg.kind === 'video') {
-        setClipMode(fg.el, false)
-        fg.el.play().then(() => setPlaying(true)).catch(() => {})
+      if (clipEl) {
+        setClipMode(clipEl, false)
+        clipEl.play().then(() => setPlaying(true)).catch(() => {})
       }
       if (cancelled || !chunks.length) return
       const type = mime.split(';')[0]
-      showResult(new Blob(chunks, { type }), `${stem(fg)}-greenscreen.${type === 'video/mp4' ? 'mp4' : 'webm'}`)
+      showResult(new Blob(chunks, { type }), `${name}-greenscreen.${type === 'video/mp4' ? 'mp4' : 'webm'}`)
     }
     ;(recorder as MediaRecorder & { cancel?: () => void }).cancel = () => { cancelled = true; recorder.stop() }
 
-    if (mode === 'clip' && fg.el instanceof HTMLVideoElement) {
-      const video = fg.el
-      await setClipMode(video, true, {
+    if (clipEl) {
+      await setClipMode(clipEl, true, {
         onProgress: setProgress,
         onEnded: () => recorder.state !== 'inactive' && recorder.stop(),
       })
       recorder.start(1000)
-      await video.play()
+      await clipEl.play()
       setPlaying(true)
     } else {
       recorder.start(1000)
@@ -483,29 +563,41 @@ export function GreenscreenStudio() {
     setRecording(mode)
   }
 
-  // Render the whole clip off-screen and save it when done; falls back to realtime recording
+  // Render the whole stack off-screen and offer it for download; falls back to realtime recording
   const exportVideo = async () => {
     const canvas = canvasRef.current
-    if (!canvas || !fg?.file || fg.kind !== 'video') return
+    if (!canvas || !mainClip?.media.file) return
     setError('')
     discardResult()
     setProgress(0)
     setRecording('clip')
+    const exportLayers: ExportLayer[] = visible.map((l) => ({
+      id: l.id,
+      width: l.media.width,
+      height: l.media.height,
+      params: l,
+      source: l === mainClip
+        ? { kind: 'base' }
+        : l.media.kind === 'video' && l.media.file
+          ? { kind: 'video', file: l.media.file, duration: finiteDuration(l.media) }
+          : { kind: 'still', layer: { source: l.media.el, width: l.media.width, height: l.media.height, dynamic: false } },
+    }))
     const bgVideo = bgMode === 'file' && bgFile?.kind === 'video' && bgFile.file
-      ? { file: bgFile.file, width: bgFile.width, height: bgFile.height, duration: (bgFile.el as HTMLVideoElement).duration }
+      ? { file: bgFile.file, width: bgFile.width, height: bgFile.height, duration: finiteDuration(bgFile) }
       : null
     const job = exportClip(
-      fg.file,
+      mainClip.media.file,
       [canvas.width, canvas.height],
-      { ...params, matte: false },
+      exportLayers,
       { still: bgVideo ? null : bgLayer, video: bgVideo },
+      transparent,
       setProgress,
     )
     exportRef.current = job
     let fallback = false
     try {
       const { blob, ext } = await job.promise
-      showResult(blob, `${stem(fg)}-greenscreen.${ext}`)
+      showResult(blob, `${name}-greenscreen.${ext}`)
     } catch (err) {
       if (err instanceof ClipExportUnsupportedError) fallback = true
       else if (!isCancel(err)) setError(t.exportFailed)
@@ -529,9 +621,10 @@ export function GreenscreenStudio() {
     else recorder.stop()
   }
 
-  const resetPosition = () => { setScale(1); setOffset([0, 0]) }
-  const animated = !!fg && (fg.kind !== 'image' || (bgMode === 'file' && bgFile?.kind === 'video'))
+  const animated = layers.some((l) => l.media.kind !== 'image') || (bgMode === 'file' && bgFile?.kind === 'video')
   const busy = !!recording || loading
+  const canExportClip = !!mainClip && !visible.some((l) => l.media.kind === 'camera')
+  const hasVideo = layers.some((l) => l.media.kind === 'video')
 
   return (
     <div>
@@ -541,20 +634,14 @@ export function GreenscreenStudio() {
         <main className="glass min-w-0 overflow-hidden rounded-3xl">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/8 p-3">
             <div className="flex gap-2">
-              {fg?.kind === 'camera' ? (
-                <button type="button" onClick={() => replaceFg(null)} disabled={busy} className={btnGhost}>
-                  <X className="size-4" /> {t.stopCamera}
-                </button>
-              ) : (
-                <button type="button" onClick={startCamera} disabled={busy} className={btnGhost}>
-                  <Camera className="size-4" /> {t.camera}
-                </button>
-              )}
+              <button type="button" onClick={startCamera} disabled={busy || hasCamera} className={btnGhost}>
+                <Camera className="size-4" /> {layers.length ? t.addCamera : t.camera}
+              </button>
               <button type="button" onClick={() => fgInputRef.current?.click()} disabled={busy} className={btnGhost}>
-                <UploadCloud className="size-4" /> {t.upload}
+                <UploadCloud className="size-4" /> {layers.length ? t.addFile : t.upload}
               </button>
             </div>
-            {fg && (
+            {layers.length > 0 && (
               <div className="flex rounded-lg border border-white/10 bg-black/20 p-1">
                 {([false, true] as const).map((m) => (
                   <button key={String(m)} type="button" onClick={() => setMatte(m)} className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold ${matte === m ? 'bg-white/12 text-white' : 'text-slate-500 hover:text-slate-300'}`}>
@@ -565,14 +652,14 @@ export function GreenscreenStudio() {
             )}
           </div>
 
-          <div className="p-4 sm:p-6">
-            {!fg && (
-              <div
-                onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
-                onDragLeave={() => setDragging(false)}
-                onDrop={(e) => { e.preventDefault(); setDragging(false); loadFile(e.dataTransfer.files[0], 'fg') }}
-                className={`spotlight flex min-h-[420px] flex-col items-center justify-center rounded-2xl border border-dashed p-8 text-center transition ${dragging ? 'border-emerald-400 bg-emerald-400/10' : 'border-white/15 bg-black/10'}`}
-              >
+          <div
+            className="p-4 sm:p-6"
+            onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => { e.preventDefault(); setDragging(false); loadFiles(e.dataTransfer.files, 'fg') }}
+          >
+            {!layers.length && (
+              <div className={`spotlight flex min-h-[420px] flex-col items-center justify-center rounded-2xl border border-dashed p-8 text-center transition ${dragging ? 'border-emerald-400 bg-emerald-400/10' : 'border-white/15 bg-black/10'}`}>
                 <div className="mb-5 flex size-16 items-center justify-center rounded-2xl border border-emerald-400/20 bg-emerald-400/10 text-emerald-300 shadow-[0_0_40px_rgba(16,185,129,.16)]">
                   {loading ? <LoaderCircle className="size-7 animate-spin" /> : <Video className="size-7" />}
                 </div>
@@ -586,8 +673,8 @@ export function GreenscreenStudio() {
               </div>
             )}
 
-            <div className={fg ? 'relative overflow-hidden rounded-2xl border border-white/10' : 'hidden'}>
-              <div className={`flex items-center justify-center ${bgMode === 'transparent' && !matte ? checker : 'bg-[#0b0e14]'}`}>
+            <div className={layers.length ? `relative overflow-hidden rounded-2xl border ${dragging ? 'border-emerald-400' : 'border-white/10'}` : 'hidden'}>
+              <div className={`flex items-center justify-center ${transparent && !matte ? checker : 'bg-[#0b0e14]'}`}>
                 <canvas
                   ref={canvasRef}
                   onPointerDown={onPointerDown}
@@ -611,14 +698,14 @@ export function GreenscreenStudio() {
                 </div>
               )}
 
-              {fg?.kind === 'video' && !recording && (
-                <button type="button" onClick={togglePlay} className="absolute bottom-3 left-3 flex size-9 items-center justify-center rounded-full border border-white/10 bg-[#080b11]/80 text-white backdrop-blur hover:bg-[#080b11]" aria-label={playing ? 'Pause' : 'Play'}>
+              {hasVideo && !recording && (
+                <button type="button" onClick={togglePlay} className="!absolute bottom-3 left-3 flex size-9 items-center justify-center rounded-full border border-white/10 bg-[#080b11]/80 text-white backdrop-blur hover:bg-[#080b11]" aria-label={playing ? 'Pause' : 'Play'}>
                   {playing ? <Pause className="size-4" /> : <Play className="size-4" />}
                 </button>
               )}
             </div>
 
-            {fg && (
+            {layers.length > 0 && (
               <p className="mt-3 flex items-center gap-2 text-xs text-slate-500">
                 <Move className="size-3.5" /> {t.dragHint}
                 <span className="ml-auto font-mono text-slate-600">{outSize[0]} × {outSize[1]}</span>
@@ -630,24 +717,52 @@ export function GreenscreenStudio() {
         </main>
 
         <aside className="space-y-5">
-          <Panel icon={<Pipette className="size-4 text-emerald-300" />} title={t.key}>
-            <div className="flex items-center gap-2">
-              <label className="relative size-10 shrink-0 cursor-pointer overflow-hidden rounded-xl border border-white/15" style={{ background: toHex(key) }} title={toHex(key)}>
-                <input type="color" value={toHex(key)} onChange={(e) => setKey(fromHex(e.target.value))} className="absolute inset-0 cursor-pointer opacity-0" />
-              </label>
-              {KEY_PRESETS.map((p) => (
-                <button key={p.id} type="button" onClick={() => setKey(p.color)} className={`${chip} ${toHex(key) === toHex(p.color) ? chipOn : ''}`}>
-                  <span className="size-3 rounded-full" style={{ background: toHex(p.color) }} /> {t[p.id]}
-                </button>
-              ))}
-            </div>
-            <div className="mt-2 grid grid-cols-2 gap-2">
-              <button type="button" onClick={() => setPicking((p) => !p)} disabled={!fg} className={`${chip} justify-center ${picking ? chipOn : ''}`}><Pipette className="size-3.5" /> {t.pick}</button>
-              <button type="button" onClick={autoDetect} disabled={!fg} className={`${chip} justify-center`}><WandSparkles className="size-3.5" /> {t.auto}</button>
-            </div>
-            <Slider label={t.similarity} value={similarity} onChange={setSimilarity} />
-            <Slider label={t.smoothness} value={smoothness} onChange={setSmoothness} />
-            <Slider label={t.spill} value={spill} onChange={setSpill} />
+          {layers.length > 0 && (
+            <Panel icon={<Layers className="size-4 text-emerald-300" />} title={t.layers} action={<span className="text-xs text-slate-500">{t.topFirst}</span>}>
+              <ul className="space-y-1.5">
+                {[...layers].reverse().map((l) => {
+                  const i = layers.indexOf(l)
+                  const KindIcon = l.media.kind === 'camera' ? Camera : l.media.kind === 'video' ? Video : ImageIcon
+                  return (
+                    <li key={l.id}>
+                      <div className={`flex items-center gap-1 rounded-xl border px-2 py-1.5 ${l.id === selected?.id ? 'border-emerald-400/50 bg-emerald-400/10' : 'border-white/8 bg-white/[0.025]'}`}>
+                        <button type="button" onClick={() => setSelectedId(l.id)} className={`flex min-w-0 flex-1 items-center gap-2 text-left text-xs ${l.visible ? 'text-slate-200' : 'text-slate-600 line-through'}`}>
+                          <span className="size-3 shrink-0 rounded-full border border-white/20" style={{ background: toHex(l.key) }} />
+                          <KindIcon className="size-3.5 shrink-0 text-slate-500" />
+                          <span className="truncate">{l.media.name}</span>
+                        </button>
+                        <IconButton label={l.visible ? t.hide : t.show} onClick={() => updateLayer(l.id, { visible: !l.visible })}>{l.visible ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}</IconButton>
+                        <IconButton label={t.up} onClick={() => moveLayer(l.id, 1)} disabled={busy || i === layers.length - 1}><ChevronUp className="size-3.5" /></IconButton>
+                        <IconButton label={t.down} onClick={() => moveLayer(l.id, -1)} disabled={busy || i === 0}><ChevronDown className="size-3.5" /></IconButton>
+                        <IconButton label={t.remove} onClick={() => removeLayer(l.id)} disabled={busy}><Trash2 className="size-3.5" /></IconButton>
+                      </div>
+                    </li>
+                  )
+                })}
+              </ul>
+            </Panel>
+          )}
+
+          <Panel icon={<Pipette className="size-4 text-emerald-300" />} title={t.key} action={selected && layers.length > 1 ? <span className="max-w-[140px] truncate text-xs text-slate-500">{selected.media.name}</span> : undefined}>
+            <fieldset disabled={!selected} className="disabled:opacity-40">
+              <div className="flex items-center gap-2">
+                <label className="relative size-10 shrink-0 cursor-pointer overflow-hidden rounded-xl border border-white/15" style={{ background: toHex(selected?.key ?? DEFAULTS.key) }} title={toHex(selected?.key ?? DEFAULTS.key)}>
+                  <input type="color" value={toHex(selected?.key ?? DEFAULTS.key)} onChange={(e) => update({ key: fromHex(e.target.value) })} className="absolute inset-0 cursor-pointer opacity-0" />
+                </label>
+                {KEY_PRESETS.map((p) => (
+                  <button key={p.id} type="button" onClick={() => update({ key: p.color })} className={`${chip} ${selected && toHex(selected.key) === toHex(p.color) ? chipOn : ''}`}>
+                    <span className="size-3 rounded-full" style={{ background: toHex(p.color) }} /> {t[p.id]}
+                  </button>
+                ))}
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <button type="button" onClick={() => setPicking((p) => !p)} className={`${chip} justify-center ${picking ? chipOn : ''}`}><Pipette className="size-3.5" /> {t.pick}</button>
+                <button type="button" onClick={autoDetect} className={`${chip} justify-center`}><WandSparkles className="size-3.5" /> {t.auto}</button>
+              </div>
+              <Slider label={t.similarity} value={selected?.similarity ?? DEFAULTS.similarity} onChange={(v) => update({ similarity: v })} />
+              <Slider label={t.smoothness} value={selected?.smoothness ?? DEFAULTS.smoothness} onChange={(v) => update({ smoothness: v })} />
+              <Slider label={t.spill} value={selected?.spill ?? DEFAULTS.spill} onChange={(v) => update({ spill: v })} />
+            </fieldset>
           </Panel>
 
           <Panel icon={<ImagePlus className="size-4 text-emerald-300" />} title={t.background}>
@@ -677,16 +792,37 @@ export function GreenscreenStudio() {
             </button>
           </Panel>
 
-          <Panel icon={<Move className="size-4 text-emerald-300" />} title={t.position} action={<button type="button" onClick={resetPosition} className="flex items-center gap-1 text-xs text-slate-500 hover:text-white"><RotateCcw className="size-3" /> {t.reset}</button>}>
-            <Slider label={t.scale} value={scale} min={0.2} max={2.5} onChange={setScale} format={(v) => `${Math.round(v * 100)}%`} />
-            <Slider label={t.x} value={offset[0]} min={-1} max={1} onChange={(v) => setOffset([v, offset[1]])} format={(v) => `${Math.round(v * 100)}`} />
-            <Slider label={t.y} value={offset[1]} min={-1} max={1} onChange={(v) => setOffset([offset[0], v])} format={(v) => `${Math.round(v * 100)}`} />
-            <button type="button" onClick={() => setMirror((m) => !m)} className={`${chip} mt-4 ${mirror ? chipOn : ''}`}><FlipHorizontal2 className="size-3.5" /> {t.mirror}</button>
+          <Panel
+            icon={<Move className="size-4 text-emerald-300" />}
+            title={t.position}
+            action={<button type="button" onClick={() => update({ scale: 1, offset: [0, 0] })} disabled={!selected} className="flex items-center gap-1 text-xs text-slate-500 hover:text-white disabled:opacity-40"><RotateCcw className="size-3" /> {t.reset}</button>}
+          >
+            <div className="mb-1 text-xs font-medium uppercase tracking-wider text-slate-500">{t.frame}</div>
+            <div className="grid grid-cols-3 gap-2">
+              {FRAMES.map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setFrame(f)}
+                  disabled={busy || (f === 'background' && !bgFile)}
+                  title={f === 'background' && !bgFile ? t.frameBgHint : undefined}
+                  className={`${chip} justify-center ${frame === f ? chipOn : ''}`}
+                >
+                  {f === 'foreground' ? t.frameFg : f === 'background' ? t.frameBg : f}
+                </button>
+              ))}
+            </div>
+            <fieldset disabled={!selected} className="disabled:opacity-40">
+              <Slider label={t.scale} value={selected?.scale ?? 1} min={0.1} max={2.5} onChange={(v) => update({ scale: v })} format={(v) => `${Math.round(v * 100)}%`} />
+              <Slider label={t.x} value={selected?.offset[0] ?? 0} min={-1} max={1} onChange={(v) => update({ offset: [v, selected?.offset[1] ?? 0] })} format={(v) => `${Math.round(v * 100)}`} />
+              <Slider label={t.y} value={selected?.offset[1] ?? 0} min={-1} max={1} onChange={(v) => update({ offset: [selected?.offset[0] ?? 0, v] })} format={(v) => `${Math.round(v * 100)}`} />
+              <button type="button" onClick={() => update({ mirror: !selected?.mirror })} className={`${chip} mt-4 ${selected?.mirror ? chipOn : ''}`}><FlipHorizontal2 className="size-3.5" /> {t.mirror}</button>
+            </fieldset>
           </Panel>
 
           <Panel icon={<Download className="size-4 text-emerald-300" />} title={t.export}>
             <div className="space-y-2">
-              <button type="button" onClick={snapshot} disabled={!fg} className={`${btnPrimary} w-full`}><Download className="size-4" /> {t.snapshot}</button>
+              <button type="button" onClick={snapshot} disabled={!layers.length} className={`${btnPrimary} w-full`}><Download className="size-4" /> {t.snapshot}</button>
               {result && !recording && (
                 <div className="space-y-2 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.06] p-3">
                   <p className="flex items-center gap-2 text-xs font-semibold text-emerald-200"><Check className="size-3.5" /> {t.ready}</p>
@@ -709,11 +845,12 @@ export function GreenscreenStudio() {
                   <button type="button" onClick={() => stopRecording(true)} className={`${btnGhost} justify-center`}><X className="size-4" /> {t.cancel}</button>
                   <button type="button" onClick={() => stopRecording()} className={`${btnDanger} justify-center`}><Square className="size-3.5 fill-current" /> {t.stop}</button>
                 </div>
-              ) : fg?.kind === 'video' ? (
+              ) : canExportClip ? (
                 <button type="button" onClick={exportVideo} className={`${btnGhost} w-full justify-center`}><Video className="size-4" /> {t.exportClip}</button>
               ) : (
                 <button type="button" onClick={() => startRecording('manual')} disabled={!animated} className={`${btnGhost} w-full justify-center`}><Circle className="size-3.5 fill-rose-500 text-rose-500" /> {t.record}</button>
               )}
+              {canExportClip && videoLayers.length > 1 && !recording && <p className="text-[11px] leading-4 text-slate-500">{t.lengthNote.replace('{name}', mainClip!.media.name)}</p>}
             </div>
           </Panel>
 
@@ -723,10 +860,32 @@ export function GreenscreenStudio() {
         </aside>
       </div>
 
-      <input ref={fgInputRef} type="file" accept="image/*,video/*" className="hidden" onChange={(e) => { loadFile(e.target.files?.[0], 'fg'); e.target.value = '' }} />
-      <input ref={bgInputRef} type="file" accept="image/*,video/*" className="hidden" onChange={(e) => { loadFile(e.target.files?.[0], 'bg'); e.target.value = '' }} />
+      <input ref={fgInputRef} type="file" accept="image/*,video/*" multiple className="hidden" onChange={(e) => { loadFiles(e.target.files, 'fg'); e.target.value = '' }} />
+      <input ref={bgInputRef} type="file" accept="image/*,video/*" className="hidden" onChange={(e) => { loadFiles(e.target.files, 'bg'); e.target.value = '' }} />
     </div>
   )
+}
+
+function IconButton({ label, onClick, disabled, children }: { label: string; onClick: () => void; disabled?: boolean; children: ReactNode }) {
+  return (
+    <button type="button" onClick={onClick} disabled={disabled} title={label} aria-label={label} className="rounded-lg p-1.5 text-slate-500 hover:bg-white/5 hover:text-white disabled:opacity-30 disabled:hover:bg-transparent">
+      {children}
+    </button>
+  )
+}
+
+function releaseMedia(media: Media | null) {
+  if (!media) return
+  if (media.el instanceof HTMLVideoElement) {
+    media.el.pause()
+    if (media.el.srcObject instanceof MediaStream) media.el.srcObject.getTracks().forEach((track) => track.stop())
+  }
+  if (media.url) URL.revokeObjectURL(media.url)
+}
+
+function finiteDuration(media: Media) {
+  const d = media.el instanceof HTMLVideoElement ? media.el.duration : 0
+  return Number.isFinite(d) ? d : 0
 }
 
 const btnBase = 'inline-flex items-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-35'

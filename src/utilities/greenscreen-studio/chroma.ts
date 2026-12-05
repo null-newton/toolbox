@@ -1,10 +1,11 @@
-// WebGL chroma-key compositor. Keys a foreground on a colour in YCbCr chroma
-// space (distance from the key's Cb/Cr, like OBS's chroma key), suppresses
-// colour spill and composites over a background with "cover" fitting.
+// WebGL chroma-key compositor. Draws a "cover"-fitted background, then each
+// layer of the stack on top in order: every layer is keyed on its own colour in
+// YCbCr chroma space (distance from the key's Cb/Cr, like OBS's chroma key),
+// has its colour spill suppressed and is blended with premultiplied alpha.
 
 export type RGB = [number, number, number]
 
-export interface ChromaParams {
+export interface LayerParams {
   key: RGB // 0–255
   similarity: number // 0–1
   smoothness: number // 0–1
@@ -12,8 +13,6 @@ export interface ChromaParams {
   scale: number
   offset: [number, number] // in output uv units, y up
   mirror: boolean
-  transparent: boolean
-  matte: boolean
 }
 
 export interface Layer {
@@ -22,6 +21,19 @@ export interface Layer {
   height: number
   /** Re-upload every frame (video, camera). Static sources upload when the source changes. */
   dynamic: boolean
+}
+
+export interface StackItem {
+  /** Stable id: one GPU texture is kept per id. */
+  id: string
+  layer: Layer
+  params: LayerParams
+}
+
+export interface RenderOptions {
+  transparent: boolean
+  /** Show only this layer's alpha matte (black/white) instead of the composite. */
+  matteId?: string | null
 }
 
 const VERT = `
@@ -33,19 +45,18 @@ void main() { v_uv = (a_pos + 1.0) * 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }
 const FRAG = `
 precision mediump float;
 varying vec2 v_uv;
-uniform sampler2D u_fg;
-uniform sampler2D u_bg;
+uniform sampler2D u_tex;
+uniform float u_pass; // 0 = background, 1 = keyed layer
+uniform vec2 u_bgScale;
 uniform vec3 u_key;
 uniform float u_sim;
 uniform float u_smooth;
 uniform float u_spill;
 uniform float u_scale;
+uniform vec2 u_fit;
 uniform vec2 u_offset;
 uniform float u_mirror;
-uniform vec2 u_bgScale;
-uniform float u_transparent;
 uniform float u_matte;
-uniform float u_hasBg;
 
 vec2 chroma(vec3 c) {
   return vec2(
@@ -55,10 +66,14 @@ vec2 chroma(vec3 c) {
 }
 
 void main() {
-  vec2 fuv = (v_uv - 0.5 - u_offset) / u_scale + 0.5;
+  if (u_pass < 0.5) {
+    gl_FragColor = vec4(texture2D(u_tex, (v_uv - 0.5) * u_bgScale + 0.5).rgb, 1.0);
+    return;
+  }
+  vec2 fuv = (v_uv - 0.5 - u_offset) / (u_scale * u_fit) + 0.5;
   if (u_mirror > 0.5) fuv.x = 1.0 - fuv.x;
   float inside = step(0.0, fuv.x) * step(fuv.x, 1.0) * step(0.0, fuv.y) * step(fuv.y, 1.0);
-  vec4 fg = texture2D(u_fg, clamp(fuv, 0.0, 1.0));
+  vec4 fg = texture2D(u_tex, clamp(fuv, 0.0, 1.0));
 
   float dist = distance(chroma(fg.rgb), chroma(u_key)) - u_sim * 0.5;
   float alpha = pow(clamp(dist / max(u_smooth * 0.5, 0.0005), 0.0, 1.0), 1.5) * inside;
@@ -67,20 +82,18 @@ void main() {
   vec3 col = mix(vec3(luma), fg.rgb, spillAmount);
 
   if (u_matte > 0.5) { gl_FragColor = vec4(vec3(alpha), 1.0); return; }
-  if (u_transparent > 0.5 || u_hasBg < 0.5) { gl_FragColor = vec4(col * alpha, alpha); return; }
-  vec4 bg = texture2D(u_bg, (v_uv - 0.5) * u_bgScale + 0.5);
-  gl_FragColor = vec4(mix(bg.rgb, col, alpha), 1.0);
+  gl_FragColor = vec4(col * alpha, alpha);
 }
 `
+
+const BG_ID = '__background__'
+const UNIFORMS = ['u_tex', 'u_pass', 'u_bgScale', 'u_key', 'u_sim', 'u_smooth', 'u_spill', 'u_scale', 'u_fit', 'u_offset', 'u_mirror', 'u_matte'] as const
 
 export class ChromaRenderer {
   private gl: WebGLRenderingContext
   private program: WebGLProgram
-  private fgTex: WebGLTexture
-  private bgTex: WebGLTexture
-  private uniforms: Record<string, WebGLUniformLocation | null> = {}
-  private fgSource: TexImageSource | null = null
-  private bgSource: TexImageSource | null = null
+  private uniforms = {} as Record<(typeof UNIFORMS)[number], WebGLUniformLocation | null>
+  private textures = new Map<string, { tex: WebGLTexture; source: TexImageSource | null }>()
 
   readonly canvas: HTMLCanvasElement
 
@@ -99,65 +112,99 @@ export class ChromaRenderer {
     gl.enableVertexAttribArray(pos)
     gl.vertexAttribPointer(pos, 2, gl.FLOAT, false, 0, 0)
 
-    for (const name of ['u_fg', 'u_bg', 'u_key', 'u_sim', 'u_smooth', 'u_spill', 'u_scale', 'u_offset', 'u_mirror', 'u_bgScale', 'u_transparent', 'u_matte', 'u_hasBg']) {
-      this.uniforms[name] = gl.getUniformLocation(this.program, name)
-    }
-    this.fgTex = makeTexture(gl)
-    this.bgTex = makeTexture(gl)
-    gl.uniform1i(this.uniforms.u_fg, 0)
-    gl.uniform1i(this.uniforms.u_bg, 1)
+    for (const name of UNIFORMS) this.uniforms[name] = gl.getUniformLocation(this.program, name)
+    gl.uniform1i(this.uniforms.u_tex, 0)
+    gl.activeTexture(gl.TEXTURE0)
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
+    gl.enable(gl.BLEND)
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
   }
 
-  render(fg: Layer, bg: Layer | null, p: ChromaParams) {
+  /** Bind the texture kept for `id`, uploading `layer` when it changed. Returns false until the source has data. */
+  private bind(id: string, layer: Layer) {
+    const { gl } = this
+    let entry = this.textures.get(id)
+    if (!entry) {
+      entry = { tex: makeTexture(gl), source: null }
+      this.textures.set(id, entry)
+    }
+    gl.bindTexture(gl.TEXTURE_2D, entry.tex)
+    if (layer.dynamic || layer.source !== entry.source) {
+      if (!ready(layer.source)) return entry.source !== null
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, layer.source)
+      entry.source = layer.source
+    }
+    return true
+  }
+
+  render(stack: StackItem[], bg: Layer | null, opts: RenderOptions) {
     const { gl, uniforms: u } = this
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height)
-
-    if (ready(fg.source) && (fg.dynamic || fg.source !== this.fgSource)) {
-      gl.activeTexture(gl.TEXTURE0)
-      gl.bindTexture(gl.TEXTURE_2D, this.fgTex)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, fg.source)
-      this.fgSource = fg.source
-    }
-    if (bg && ready(bg.source) && (bg.dynamic || bg.source !== this.bgSource)) {
-      gl.activeTexture(gl.TEXTURE1)
-      gl.bindTexture(gl.TEXTURE_2D, this.bgTex)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bg.source)
-      this.bgSource = bg.source
-    }
-    gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, this.fgTex)
-    gl.activeTexture(gl.TEXTURE1)
-    gl.bindTexture(gl.TEXTURE_2D, this.bgTex)
-
-    // "cover" fit of the background into the output frame
     const outAspect = this.canvas.width / this.canvas.height
-    const bgAspect = bg ? bg.width / bg.height : outAspect
-    const bgScale: [number, number] = bgAspect > outAspect ? [outAspect / bgAspect, 1] : [1, bgAspect / outAspect]
-
-    gl.uniform3f(u.u_key, p.key[0] / 255, p.key[1] / 255, p.key[2] / 255)
-    gl.uniform1f(u.u_sim, p.similarity)
-    gl.uniform1f(u.u_smooth, p.smoothness)
-    gl.uniform1f(u.u_spill, p.spill)
-    gl.uniform1f(u.u_scale, p.scale)
-    gl.uniform2f(u.u_offset, p.offset[0], p.offset[1])
-    gl.uniform1f(u.u_mirror, p.mirror ? 1 : 0)
-    gl.uniform2f(u.u_bgScale, bgScale[0], bgScale[1])
-    gl.uniform1f(u.u_transparent, p.transparent ? 1 : 0)
-    gl.uniform1f(u.u_matte, p.matte ? 1 : 0)
-    gl.uniform1f(u.u_hasBg, bg ? 1 : 0)
-
-    gl.clearColor(0, 0, 0, 0)
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+    gl.clearColor(0, 0, 0, opts.matteId ? 1 : 0)
     gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+
+    const used = new Set<string>()
+    if (bg && !opts.transparent && !opts.matteId) {
+      used.add(BG_ID)
+      if (this.bind(BG_ID, bg)) {
+        const bgAspect = bg.width / bg.height
+        gl.uniform1f(u.u_pass, 0)
+        const [sx, sy] = bgAspect > outAspect ? [outAspect / bgAspect, 1] : [1, bgAspect / outAspect]
+        gl.uniform2f(u.u_bgScale, sx, sy)
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+      }
+    }
+
+    gl.uniform1f(u.u_pass, 1)
+    for (const { id, layer, params: p } of stack) {
+      if (opts.matteId && id !== opts.matteId) continue
+      used.add(id)
+      if (!this.bind(id, layer)) continue
+      const fit = containFit(layer.width / layer.height, outAspect)
+      gl.uniform3f(u.u_key, p.key[0] / 255, p.key[1] / 255, p.key[2] / 255)
+      gl.uniform1f(u.u_sim, p.similarity)
+      gl.uniform1f(u.u_smooth, p.smoothness)
+      gl.uniform1f(u.u_spill, p.spill)
+      gl.uniform1f(u.u_scale, p.scale)
+      gl.uniform2f(u.u_fit, fit[0], fit[1])
+      gl.uniform2f(u.u_offset, p.offset[0], p.offset[1])
+      gl.uniform1f(u.u_mirror, p.mirror ? 1 : 0)
+      gl.uniform1f(u.u_matte, opts.matteId ? 1 : 0)
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    }
+
+    // Free textures of layers that are gone (keep hidden ones only while they're in use)
+    if (!opts.matteId) {
+      for (const [id, entry] of this.textures) {
+        if (!used.has(id)) { gl.deleteTexture(entry.tex); this.textures.delete(id) }
+      }
+    }
   }
 
   dispose() {
     const { gl } = this
-    gl.deleteTexture(this.fgTex)
-    gl.deleteTexture(this.bgTex)
+    for (const entry of this.textures.values()) gl.deleteTexture(entry.tex)
+    this.textures.clear()
     gl.deleteProgram(this.program)
   }
+}
+
+/** Share of the output frame (x, y) a "contain"-fitted layer occupies at scale 1. */
+export function containFit(layerAspect: number, outAspect: number): [number, number] {
+  return layerAspect > outAspect ? [1, outAspect / layerAspect] : [layerAspect / outAspect, 1]
+}
+
+const chromaOf = (c: RGB) => {
+  const [r, g, b] = c.map((v) => v / 255)
+  return [-0.168736 * r - 0.331264 * g + 0.5 * b, 0.5 * r - 0.418688 * g - 0.081312 * b]
+}
+
+/** How opaque a pixel of colour `rgb` stays after keying (same formula as the shader). */
+export function keyAlpha(rgb: RGB, p: Pick<LayerParams, 'key' | 'similarity' | 'smoothness'>) {
+  const [a1, a2] = chromaOf(rgb), [b1, b2] = chromaOf(p.key)
+  const dist = Math.hypot(a1 - b1, a2 - b2) - p.similarity * 0.5
+  return Math.pow(Math.min(1, Math.max(0, dist / Math.max(p.smoothness * 0.5, 0.0005))), 1.5)
 }
 
 function ready(source: TexImageSource) {
